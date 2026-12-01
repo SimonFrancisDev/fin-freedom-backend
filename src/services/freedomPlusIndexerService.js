@@ -269,6 +269,7 @@ let liveQueue = Promise.resolve();
 let socketHandlers = null;
 let confirmationTimer = null;
 let sharedRealtimeConnection = false;
+let confirmedRecoveryAttempt = 0;
 
 async function startupRecovery() {
   if (!env.FREEDOM_PLUS_STARTUP_REPLAY_ENABLED) {
@@ -279,10 +280,14 @@ async function startupRecovery() {
 }
 
 async function scheduledPass() {
-  if (running) return null;
+  if (running) {
+    if (realtimeStarted) scheduleConfirmedRecovery();
+    return null;
+  }
   running = true;
   try {
     const result = await syncFreedomPlusOnce();
+    confirmedRecoveryAttempt = 0;
     if (result.enabled) {
       console.log('[FREEDOM_PLUS_INDEXER_PASS]', {
         head: result.head,
@@ -292,6 +297,8 @@ async function scheduledPass() {
     }
     return result;
   } catch (error) {
+    confirmedRecoveryAttempt += 1;
+    if (realtimeStarted) scheduleConfirmedRecovery();
     console.error('[FREEDOM_PLUS_INDEXER_FAILED]', {
       message: String(error?.message || error),
     });
@@ -327,6 +334,7 @@ export async function stopFreedomPlusIndexer() {
   reconnectTimer = null;
   if (confirmationTimer) clearTimeout(confirmationTimer);
   confirmationTimer = null;
+  confirmedRecoveryAttempt = 0;
   if (!sharedRealtimeConnection) await cleanupRealtime();
   sharedRealtimeConnection = false;
   await liveQueue.catch(() => {});
@@ -429,7 +437,7 @@ function scheduleConfirmedRecovery() {
         recoveredEvents: result.targets.reduce((sum, target) => sum + target.processed, 0),
       });
     });
-  }, 12000);
+  }, Math.min(12000 * Math.pow(2, Math.min(confirmedRecoveryAttempt, 5)), 120000));
   confirmationTimer.unref?.();
 }
 

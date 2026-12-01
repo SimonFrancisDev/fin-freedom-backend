@@ -73,7 +73,8 @@ test('shared WebSocket reconnect requests confirmed Freedom-Plus catch-up', () =
 test('shared WebSocket startup and reconnect request one-shot base catch-up', () => {
   const connect = functionBody(realtimeSource, 'connectRealtimeProvider');
 
-  assert.match(connect, /runConfirmedIndexerRecovery\(\{/);
+  assert.match(connect, /recoverConfirmedEvents\(recoveryReason\)/);
+  assert.match(realtimeSource, /runConfirmedIndexerRecovery\(\{ reason, processRole: 'worker' \}\)/);
   assert.match(connect, /'websocket-startup'/);
   assert.match(connect, /'websocket-reconnect'/);
   assert.doesNotMatch(connect, /startIndexer|setInterval/);

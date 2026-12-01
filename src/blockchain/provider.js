@@ -187,7 +187,7 @@ function isRateLimitError(error) {
   );
 }
 
-function isOutOfCreditsError(error) {
+export function isOutOfCreditsError(error) {
   const lower = buildErrorMessage(error).toLowerCase();
 
   return (
@@ -197,6 +197,8 @@ function isOutOfCreditsError(error) {
     lower.includes('out of credits') ||
     lower.includes('billing') ||
     lower.includes('quota exceeded') ||
+    lower.includes('monthly capacity limit exceeded') ||
+    lower.includes('rpc_capacity_blocked') ||
     lower.includes('upgrade required')
   );
 }
@@ -316,7 +318,15 @@ function getHealthyHttpProviderEntries() {
     (entry) => entry.cooldownUntil <= now
   );
 
-  return healthy.length > 0 ? healthy : httpProviderEntries;
+  if (healthy.length > 0) return healthy;
+
+  // An exhausted sole provider must not bypass its own quota cooldown.
+  const retryable = httpProviderEntries.filter((entry) => !entry.quotaExhausted);
+  if (retryable.length > 0) return retryable;
+  const error = new Error('RPC capacity unavailable; waiting for provider quota cooldown');
+  error.code = 'RPC_CAPACITY_BLOCKED';
+  error.retryAfterMs = Math.max(1, Math.min(...httpProviderEntries.map((entry) => entry.cooldownUntil)) - now);
+  throw error;
 }
 
 function pickNextHttpProviderEntry() {
@@ -366,6 +376,7 @@ function pickNextWsProviderEntry() {
 }
 
 function markHttpProviderSuccess(entry) {
+  entry.quotaExhausted = false;
   entry.failures = 0;
   entry.cooldownUntil = 0;
   entry.lastError = '';
@@ -374,6 +385,7 @@ function markHttpProviderSuccess(entry) {
 }
 
 function markHttpProviderFailure(entry, error) {
+  entry.quotaExhausted = isOutOfCreditsError(error);
   entry.failures += 1;
   entry.lastError = buildErrorMessage(error) || 'Unknown RPC error';
 
@@ -1007,17 +1019,18 @@ export async function safeRpcCall(
     await enforceRateLimit();
     await acquireRpcSlot();
 
-    const entry = pickNextHttpProviderEntry();
+    let entry;
     let releasedEarly = false;
 
     try {
+      entry = pickNextHttpProviderEntry();
       const result = await fn(entry.provider, entry);
       markHttpProviderSuccess(entry);
       return result;
     } catch (error) {
       lastError = error;
 
-      if (!isTransientRpcError(error)) {
+      if (!entry || !isTransientRpcError(error)) {
         throw error;
       }
 

@@ -1,6 +1,7 @@
 import { Contract, WebSocketProvider } from 'ethers';
 import env from '../config/env.js';
 import { getContracts } from '../blockchain/contracts.js';
+import { isOutOfCreditsError } from '../blockchain/provider.js';
 import { historicalOrbitRepairEventNames } from '../blockchain/historicalOrbitRepair.js';
 import { getFreedomPlusContractEntries } from '../blockchain/freedomPlusContracts.js';
 import {
@@ -31,6 +32,12 @@ let stopping = false;
 let currentWsIndex = 0;
 let activeEventSaves = 0;
 const eventQueue = [];
+let confirmedRecoveryTimer = null;
+let confirmedRecoveryRunning = false;
+let confirmedRecoveryPending = false;
+let confirmedRecoveryAttempt = 0;
+let confirmedRecoveryBlock = 0;
+let confirmedRecoveryReason = '';
 
 const REALTIME_QUEUE_CONCURRENCY = Math.max(
   1,
@@ -217,6 +224,7 @@ async function attachListener(contract, eventName, label) {
         logIndex: Number(log?.index ?? -1),
         queueDepth: eventQueue.length,
       });
+      scheduleConfirmedRecovery('event-queue-overflow', log.blockNumber);
       return;
     }
 
@@ -373,6 +381,54 @@ async function processRealtimeEvent({ contract, eventName, label, log }) {
       logIndex: Number(log?.index ?? -1),
       message: buildErrorMessage(error),
     });
+    scheduleConfirmedRecovery('event-save-failed', log?.blockNumber);
+  }
+}
+
+function scheduleConfirmedRecovery(reason, blockNumber = 0) {
+  if (stopping || !realtimeStarted) return;
+  confirmedRecoveryPending = true;
+  confirmedRecoveryReason = reason;
+  confirmedRecoveryBlock = Math.max(confirmedRecoveryBlock, Number(blockNumber) || 0);
+  if (confirmedRecoveryTimer || confirmedRecoveryRunning) return;
+  const delayMs = Math.min(12000 * Math.pow(2, Math.min(confirmedRecoveryAttempt, 5)), 120000);
+  confirmedRecoveryTimer = setTimeout(() => {
+    confirmedRecoveryTimer = null;
+    return recoverConfirmedEvents(confirmedRecoveryReason);
+  }, delayMs);
+  confirmedRecoveryTimer.unref?.();
+}
+
+async function recoverConfirmedEvents(reason) {
+  if (stopping || !realtimeStarted) return;
+  if (confirmedRecoveryRunning) {
+    scheduleConfirmedRecovery(reason);
+    return;
+  }
+  confirmedRecoveryRunning = true;
+  confirmedRecoveryPending = false;
+  try {
+    const result = await runConfirmedIndexerRecovery({ reason, processRole: 'worker' });
+    const incomplete = result?.ordered?.results?.some((item) =>
+      ['error', 'cooldown', 'gap', 'leased'].includes(item.status) || Number(item.lagBlocks) > 0
+    );
+    if (!result?.skipped && (incomplete || Number(result?.safeBlock || 0) < confirmedRecoveryBlock)) {
+      confirmedRecoveryAttempt += 1;
+      scheduleConfirmedRecovery(reason);
+    } else {
+      confirmedRecoveryAttempt = 0;
+      if (!confirmedRecoveryPending) confirmedRecoveryBlock = 0;
+      console.log('[REALTIME_EVENT_CONFIRMED_RECOVERY_COMPLETE]', {
+        reason, safeBlock: result?.safeBlock ?? null, skipped: result?.skipped === true,
+      });
+    }
+  } catch (error) {
+    confirmedRecoveryAttempt += 1;
+    console.error('[REALTIME_EVENT_CONFIRMED_RECOVERY_FAILED]', { reason, message: buildErrorMessage(error) });
+    scheduleConfirmedRecovery(reason);
+  } finally {
+    confirmedRecoveryRunning = false;
+    if (confirmedRecoveryPending) scheduleConfirmedRecovery(confirmedRecoveryReason);
   }
 }
 
@@ -467,7 +523,9 @@ function scheduleReconnect(reason = null) {
     return;
   }
 
-  const delayMs = Math.min(
+  const delayMs = isOutOfCreditsError(reason) ? Math.max(
+    15000, Number(env.RPC_OUT_OF_CREDITS_COOLDOWN_MS) || 120000
+  ) : Math.min(
     getReconnectBaseDelayMs() * Math.pow(2, Math.max(0, realtimeHealth.reconnectAttempt - 1)),
     getReconnectMaxDelayMs()
   );
@@ -505,7 +563,6 @@ function attachSocketHandlers(provider) {
     realtimeHealth.connected = true;
     realtimeHealth.lastConnectedAt = new Date();
     realtimeHealth.lastError = '';
-    realtimeHealth.reconnectAttempt = 0;
     console.log('[REALTIME_EVENT_WS_OPEN]', {
       url: realtimeHealth.currentWsUrl,
       index: realtimeHealth.currentWsIndex,
@@ -628,23 +685,7 @@ async function connectRealtimeProvider() {
     ? 'websocket-reconnect'
     : 'websocket-startup';
 
-  runConfirmedIndexerRecovery({
-    reason: recoveryReason,
-    processRole: 'worker',
-  })
-    .then((result) => {
-      console.log('[REALTIME_EVENT_CONFIRMED_RECOVERY_COMPLETE]', {
-        reason: recoveryReason,
-        safeBlock: result?.safeBlock ?? null,
-        skipped: result?.skipped === true,
-      });
-    })
-    .catch((error) => {
-      console.error('[REALTIME_EVENT_CONFIRMED_RECOVERY_FAILED]', {
-        reason: recoveryReason,
-        message: buildErrorMessage(error),
-      });
-    });
+  void recoverConfirmedEvents(recoveryReason);
 
   if (recoveringConnection && freedomPlusListeners > 0) {
     requestFreedomPlusConfirmedRecovery('shared-websocket-reconnect');
@@ -698,6 +739,12 @@ export async function stopRealtimeEventIndexer() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+
+  if (confirmedRecoveryTimer) clearTimeout(confirmedRecoveryTimer);
+  confirmedRecoveryTimer = null;
+  confirmedRecoveryPending = false;
+  confirmedRecoveryAttempt = 0;
+  confirmedRecoveryBlock = 0;
 
   eventQueue.length = 0;
   updateQueueHealth();
