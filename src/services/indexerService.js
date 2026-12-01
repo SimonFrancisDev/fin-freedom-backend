@@ -1,5 +1,6 @@
 import SyncState from '../models/SyncState.js';
 import { historicalOrbitRepairEventNames, historicalOrbitEventFields } from '../blockchain/historicalOrbitRepair.js';
+import { historicalRegistrationEventFields } from '../blockchain/historicalRegistrationRepair.js';
 import IndexedReceipt from '../models/IndexedReceipt.js';
 import IndexedOrbitEvent from '../models/IndexedOrbitEvent.js';
 import IndexedRegistrationEvent from '../models/IndexedRegistrationEvent.js';
@@ -715,7 +716,8 @@ export async function saveReceiptLog(chainId, log, parsed, block) {
 
 export async function saveRegistrationLog(chainId, contractAddress, log, parsed, block) {
   const args = parsed.args || {};
-  const user = toLower(args.user || '');
+  const repairFields = historicalRegistrationEventFields(parsed);
+  const user = repairFields?.user || toLower(args.user || '');
 
   await IndexedRegistrationEvent.updateOne(
     { txHash: toLower(log.transactionHash), logIndex: log.index },
@@ -729,10 +731,10 @@ export async function saveRegistrationLog(chainId, contractAddress, log, parsed,
         contractAddress: toLower(contractAddress),
         eventName: parsed.name,
         user,
-        referrer: toLower(args.referrer || ''),
+        referrer: repairFields?.referrer ?? toLower(args.referrer || ''),
         level: Number(args.level || 0),
         timestamp: toDateFromSeconds(block.timestamp),
-        raw: Object.fromEntries(
+        raw: repairFields?.raw ?? Object.fromEntries(
           Object.entries(args).map(([k, v]) => [
             k,
             typeof v === 'bigint' ? v.toString() : v,
@@ -1441,7 +1443,7 @@ async function processLogsForContract({
 
     if (
       contractKey === 'registration' &&
-      ['Registered', 'LevelActivated', 'FounderRepActivated'].includes(parsed.name)
+      ['Registered', 'LevelActivated', 'FounderRepActivated', 'HistoricalMatrixParentRepaired'].includes(parsed.name)
     ) {
       await saveRegistrationLog(chainId, contractAddress, log, parsed, block);
       continue;

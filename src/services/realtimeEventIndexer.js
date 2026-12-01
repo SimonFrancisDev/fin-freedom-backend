@@ -152,6 +152,7 @@ function buildListenerSpecs() {
   return [
     ['registration', 'Registered'],
     ['registration', 'LevelActivated'],
+    ['registration', 'HistoricalMatrixParentRepaired'],
     ['levelManager', 'FounderRepActivated'],
     ['levelManager', 'DetailedPayoutReceiptRecorded'],
     ['levelManager', 'ActivationFinancialSummaryRecorded'],
@@ -286,7 +287,7 @@ async function processRealtimeEvent({ contract, eventName, label, log }) {
 
     if (
       label === 'registration' &&
-      ['Registered', 'LevelActivated'].includes(parsed.name)
+      ['Registered', 'LevelActivated', 'HistoricalMatrixParentRepaired'].includes(parsed.name)
     ) {
       await saveRegistrationLog(chainId, contract.target, log, parsed, block);
     }
