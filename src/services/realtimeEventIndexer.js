@@ -409,6 +409,17 @@ async function recoverConfirmedEvents(reason) {
   confirmedRecoveryPending = false;
   try {
     const result = await runConfirmedIndexerRecovery({ reason, processRole: 'worker' });
+    const decodingBlocked = [...(result?.ordered?.results || []), ...(result?.ordered?.errors || [])].some((item) =>
+      /\[PARSE_LOG_(?:EMPTY|FAILED)\]/.test(String(item.error || ''))
+    );
+    if (decodingBlocked) {
+      // Retrying transport cannot repair an unknown historical event schema.
+      confirmedRecoveryPending = false;
+      console.error('[REALTIME_EVENT_CONFIRMED_RECOVERY_BLOCKED]', {
+        reason, message: 'Historical event decoding requires a separate reviewed correction',
+      });
+      return;
+    }
     const incomplete = result?.ordered?.results?.some((item) =>
       ['error', 'cooldown', 'gap', 'leased'].includes(item.status) || Number(item.lagBlocks) > 0
     );

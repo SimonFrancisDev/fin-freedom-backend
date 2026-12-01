@@ -210,6 +210,50 @@ if (!vm.SourceTextModule) {
     assert.equal(time.timers.size, 0);
   });
 
+  test('deterministic historical decoding errors do not trigger automatic RPC retries', async () => {
+    let attempts = 0;
+    const { module, time } = await realtimeHarness(async () => {
+      attempts++;
+      return { safeBlock: 100, ordered: {
+        results: [{ status: 'cooldown', lagBlocks: 10 }],
+        errors: [{ key: 'registration', error: '[PARSE_LOG_EMPTY] registration historical event' }],
+      } };
+    });
+    await module.startRealtimeEventIndexer();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    assert.equal(attempts, 1);
+    assert.equal(time.timers.size, 0);
+    await module.stopRealtimeEventIndexer();
+  });
+
+  test('an ordered pass retains a decoding error even when its final result is cooldown', async () => {
+    const source = await readFile(new URL('../src/services/indexerService.js', import.meta.url), 'utf8');
+    const start = source.indexOf('export async function runIndexerCycle(');
+    const end = source.indexOf('export async function runIndexerPass(', start);
+    assert.ok(start >= 0 && end > start);
+    let goodPasses = 0;
+    const context = vm.createContext({
+      console: { error() {} }, buildErrorMessage: error => error.message,
+      processTargetChunk: async ({ target }) => {
+        if (target.key === 'registration') {
+          if (!goodPasses) throw new Error('[PARSE_LOG_EMPTY] historical event');
+          return { key: target.key, status: 'cooldown', processed: false };
+        }
+        return { key: target.key, status: goodPasses++ ? 'idle' : 'synced', processed: goodPasses === 1 };
+      },
+    });
+    const module = new vm.SourceTextModule(source.slice(start, end), { context });
+    await module.link(() => { throw new Error('Unexpected import'); });
+    await module.evaluate();
+    const result = await module.namespace.runIndexerCycle({
+      chainId: 137, safeBlock: 100, latestBlock: 102,
+      targets: [{ key: 'registration' }, { key: 'orbit' }],
+    });
+    assert.equal(result.results[0].status, 'cooldown');
+    assert.equal(result.errors.length, 1);
+    assert.match(result.errors[0].error, /PARSE_LOG_EMPTY/);
+  });
+
   test('socket quota rejection waits for quota cooldown and coalesces duplicate reconnect requests', async () => {
     const { module, time } = await realtimeHarness(async () => ({ safeBlock: 98 }));
     await module.startRealtimeEventIndexer();

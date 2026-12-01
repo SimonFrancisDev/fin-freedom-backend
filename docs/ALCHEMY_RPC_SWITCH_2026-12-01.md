@@ -21,13 +21,18 @@ services. Event-driven indexing remains enabled; periodic polling stays disabled
   periodic scanner. Checkpoint persistence and event projections are unchanged.
 - Wait through quota cooldown on shared WebSocket reconnect; do not reset reconnect
   backoff merely because a transport handshake succeeded.
+- Do not repeatedly retry a deterministic historical log decoding failure as if
+  it were an RPC outage. Report it as blocked; do not skip the log or change its
+  checkpoint. The already-documented November 19 registration repair-event decoder
+  issue is separate and remains outside this RPC-only rollout.
 
 ## Validation
 
 The original code failed ten of twelve initial isolated regression cases. The
-corrected code passes sixteen isolated cases, including recovery completion,
+corrected code passes eighteen isolated cases, including recovery completion,
 failure backoff, shutdown, concurrent recovery requests and checkpoint leases.
-The full backend suite passed 110 tests before the final lease-case extension.
+The full backend suite passed 127 tests with the isolated recovery cases expanded
+under Node's experimental VM-module test runner (110 top-level tests otherwise).
 Tests use synthetic RPC/database collaborators and cannot broadcast transactions.
 
 Six bounded live Alchemy HTTP reads verified chain ID 137, deployed registration

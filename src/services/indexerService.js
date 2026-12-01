@@ -2203,6 +2203,7 @@ export async function replayOpenGaps({
 export async function runIndexerCycle(context = null) {
   const ctx = context || (await buildIndexerContext());
 
+  const recoveryErrors = new Map();
   let finalResults = [];
   let stillBehind = true;
 
@@ -2234,6 +2235,10 @@ export async function runIndexerCycle(context = null) {
       })
     );
 
+    for (const result of results) {
+      if (result.error) recoveryErrors.set(result.key, { key: result.key, error: result.error });
+      else if (result.processed || result.status === 'idle') recoveryErrors.delete(result.key);
+    }
     finalResults = results;
 
     stillBehind = results.some(
@@ -2245,6 +2250,8 @@ export async function runIndexerCycle(context = null) {
     latestBlock: ctx.latestBlock,
     safeBlock: ctx.safeBlock,
     results: finalResults,
+    // A later cooldown result must not hide a deterministic decoding failure.
+    errors: [...recoveryErrors.values()],
   };
 }
 
