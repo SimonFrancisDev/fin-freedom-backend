@@ -269,6 +269,17 @@ export async function freedomPlusOrbit(address, level, query = {}) {
   const positions = await FreedomPlusPosition.find(filter).sort({ cycle: 1, position: 1 }).lean();
   const activationIds = [...new Set(positions.map((item) => item.activationId).filter(Boolean))];
   const participants = [...new Set(positions.map((item) => item.participant).filter(Boolean))];
+  let referralCodes = [];
+  if (participants.length) {
+    try {
+      referralCodes = await ReferralCode.find({ walletAddress: { $in: participants.map((address) => address.toLowerCase()) }, isActive: true })
+        .select('walletAddress shortCode').lean();
+    } catch {
+      // Identity decoration must not make existing placement/payment records unavailable.
+      console.warn('[FREEDOM_PLUS_ORBIT_IDENTITIES_UNAVAILABLE]');
+    }
+  }
+  const referralByWallet = new Map(referralCodes.map((item) => [String(item.walletAddress).toLowerCase(), item.shortCode]));
   const registrations = participants.length ? await IndexedRegistrationEvent.find({ chainId: env.CHAIN_ID, user: { $in: participants }, eventName: 'Registered' }).sort({ blockNumber: 1, logIndex: 1 }).lean() : [];
   const payments = activationIds.length
     ? await FreedomPlusPayment.find({ chainId: env.CHAIN_ID, activationId: { $in: activationIds } })
@@ -288,6 +299,7 @@ export async function freedomPlusOrbit(address, level, query = {}) {
   }
   return positions.map((position) => ({
     ...position,
+    participantReferralId: referralByWallet.get(String(position.participant || '').toLowerCase()) || '',
     occupantReferrer: referrerByParticipant.get(String(position.participant || '').toLowerCase()) || '',
     relationship: String(position.participant || '').toLowerCase() === normalized ? 'owner' : referrerByParticipant.get(String(position.participant || '').toLowerCase()) === normalized ? 'direct' : 'indirect',
     payments: paymentsByActivation.get(String(position.activationId || '').toLowerCase()) || [],

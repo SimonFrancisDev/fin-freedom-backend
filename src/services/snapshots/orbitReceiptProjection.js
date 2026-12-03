@@ -2,7 +2,17 @@ const lower = (value) => String(value || '').toLowerCase();
 const point = (a, b) => Number(a.blockNumber || 0) - Number(b.blockNumber || 0)
   || Number(a.logIndex || 0) - Number(b.logIndex || 0);
 
-export const ORBIT_RECEIPT_SNAPSHOT_VERSIONS = { level: 5, position: 4, cycle: 7 };
+export const ORBIT_RECEIPT_SNAPSHOT_VERSIONS = { level: 6, position: 4, cycle: 7 };
+
+export function nextOrbitPosition(positions, totalPositions) {
+  const occupied = new Set(positions.filter(position => position.occupant &&
+    position.occupant.toLowerCase() !== '0x0000000000000000000000000000000000000000')
+    .map(position => Number(position.number)));
+  for (let position = 1; position <= totalPositions; position += 1) {
+    if (!occupied.has(position)) return position;
+  }
+  return totalPositions + 1;
+}
 
 export function orbitReceiptQuery(address, level, { position, cycleNumber } = {}) {
   const source = { orbitOwner: lower(address) };

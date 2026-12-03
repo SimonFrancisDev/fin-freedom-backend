@@ -1,7 +1,7 @@
 import { ethers } from 'ethers';
 import { applyHistoricalOrbitRepair } from '../../blockchain/historicalOrbitRepair.js';
 import { orbitReceiptQuery, selectOrbitReceipts, orbitReceiptMetadata,
-  ORBIT_RECEIPT_SNAPSHOT_VERSIONS } from './orbitReceiptProjection.js';
+  ORBIT_RECEIPT_SNAPSHOT_VERSIONS, nextOrbitPosition } from './orbitReceiptProjection.js';
 import IndexedReceipt from '../../models/IndexedReceipt.js';
 import IndexedOrbitEvent from '../../models/IndexedOrbitEvent.js';
 import OrbitLevelSnapshot from '../../models/OrbitLevelSnapshot.js';
@@ -726,9 +726,7 @@ export async function buildOrbitLevelSnapshot(address, level, options = {}) {
   }
 
   const filledCurrentPositions = countFilledPositions(positions);
-  const currentPosition = currentEvents.some(event => event.eventName === 'HistoricalOrbitSlotRepaired')
-    ? (positions.find(position => !position.occupant)?.number ?? 0)
-    : filledCurrentPositions >= positionsCount ? 0 : filledCurrentPositions + 1;
+  const currentPosition = nextOrbitPosition(positions, positionsCount);
 
   logDebug('[CURRENT_CYCLE_POSITION_CHECK]', {
     address: normalizedAddress,

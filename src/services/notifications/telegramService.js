@@ -212,7 +212,14 @@ function normalizeTemplateParams(type, params = {}) {
   }
 
   if (type === 'token_reward_minted' || type === 'token_reward_eligibility') {
-    if (next.amount !== undefined) next.amount = formatRawUnits(next.amount, 6, null);
+    // Indexed notifications already contain display units, including older queued rows.
+    if (next.amount !== undefined) {
+      const display = next.amountUnits === 'raw'
+        ? formatRawUnits(next.amount, 6, null)
+        : String(next.amount).trim();
+      const match = display.match(/^(-?\d+)(?:\.(\d+))?$/);
+      next.amount = match ? `${match[1]}.${(match[2] || '').padEnd(2, '0')}` : display;
+    }
   }
 
   return next;
@@ -480,7 +487,7 @@ export async function dispatchTelegramNotification(notification) {
 }
 
 export async function sendTelegramAttempt(attempt) {
-  if (!attempt || attempt.status === 'sent') return attempt;
+  if (!attempt || attempt.status === 'sent' || attempt.status === 'skipped') return attempt;
 
   const notification = attempt.notificationId && typeof attempt.notificationId === 'object'
     ? attempt.notificationId
@@ -500,7 +507,17 @@ export async function sendTelegramAttempt(attempt) {
       }).lean()
     : null;
 
-  const chatId = subscription?.chatId || env.TELEGRAM_ADMIN_CHAT_ID;
+  const isPersonal = Boolean(attempt.notificationId || attempt.walletAddress);
+  const preferenceKey = notification && preferenceKeyForNotification(notification.notificationType);
+  if (isPersonal && (!env.TELEGRAM_USER_NOTIFICATIONS_ENABLED || !notification?.walletAddress ||
+      !subscription?.chatId || (preferenceKey && subscription.preferences?.[preferenceKey] === false))) {
+    attempt.status = 'skipped';
+    attempt.lastError = 'Personal Telegram delivery is no longer authorized';
+    attempt.nextRetryAt = null;
+    await attempt.save();
+    return attempt;
+  }
+  const chatId = isPersonal ? subscription.chatId : env.TELEGRAM_ADMIN_CHAT_ID;
   if (!chatId) {
     attempt.status = 'skipped';
     attempt.lastError = 'No Telegram chat configured';

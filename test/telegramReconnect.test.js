@@ -42,6 +42,53 @@ function harness() {
 }
 const notification = { _id: 'notification-test', walletAddress: wallet, notificationType: 'payment_received' };
 
+test('token display units are not converted twice, including legacy queued integers', () => {
+  const h = harness();
+  for (const type of ['token_reward_minted', 'token_reward_eligibility']) {
+    for (const tokenSymbol of ['FGT', 'FGTr']) {
+      for (const [amount, expected] of [['10', '10.00'], ['50', '50.00'], ['10.5', '10.50'],
+        ['0', '0.00'], ['0.000001', '0.000001'], ['12345678901234567890', '12345678901234567890.00']]) {
+        assert.equal(h.context.normalizeTemplateParams(type, { amount, tokenSymbol }).amount, expected);
+      }
+      assert.equal(h.context.normalizeTemplateParams(type, { amount: '50000000', amountUnits: 'raw' }).amount, '50.00');
+    }
+  }
+  assert.equal(h.context.normalizeTemplateParams('payment_received', { amount: '10.00' }).amount, '10.00');
+});
+
+test('personal queued notifications never fall back to admin after unsubscribe or deletion', async () => {
+  for (const linked of [notification, null, 'unpopulated-notification-id']) {
+    const h = harness();
+    h.context.env.TELEGRAM_ADMIN_CHAT_ID = 'admin-only';
+    const attempt = { notificationId: linked, walletAddress: wallet, status: 'queued', save: async () => {} };
+    await h.context.sendTelegramAttempt(attempt);
+    assert.equal(attempt.status, 'skipped');
+    assert.equal(h.messages.length, 0);
+  }
+});
+
+test('sender rechecks category consent and uses only the active personal chat', async () => {
+  const h = harness();
+  h.context.env.TELEGRAM_ADMIN_CHAT_ID = 'admin-only';
+  Object.assign(h.row, { status: 'active', chatId: 'personal-chat' });
+  h.row.preferences.paymentReceived = false;
+  const attempt = () => ({ notificationId: notification, walletAddress: wallet, status: 'queued', save: async () => {} });
+  const disabled = attempt();
+  await h.context.sendTelegramAttempt(disabled);
+  assert.equal(disabled.status, 'skipped');
+  assert.equal(h.messages.length, 0);
+  h.row.preferences.paymentReceived = true;
+  const allowed = attempt();
+  await h.context.sendTelegramAttempt(allowed);
+  assert.equal(allowed.status, 'sent');
+  assert.equal(h.messages[0].chat_id, 'personal-chat');
+  await h.context.sendTelegramAttempt(allowed);
+  assert.equal(h.messages.length, 1);
+  const admin = { notificationId: null, walletAddress: '', status: 'queued', message: 'Explicit admin alert', save: async () => {} };
+  await h.context.sendTelegramAttempt(admin);
+  assert.equal(h.messages[1].chat_id, 'admin-only');
+});
+
 test('reconnecting requires wallet authorization and remains pending until Telegram verification', async () => {
   const h = harness();
   await assert.rejects(h.context.startTelegramLink({ walletAddress: wallet }), /Wallet proof required/);
