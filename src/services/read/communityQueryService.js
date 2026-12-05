@@ -1,4 +1,5 @@
 import { ethers } from 'ethers';
+import env from '../../config/env.js';
 import { getContracts } from '../../blockchain/contracts.js';
 import { getFreedomPlusContracts } from '../../blockchain/freedomPlusContracts.js';
 import { safeRpcCall } from '../../blockchain/provider.js';
@@ -9,13 +10,13 @@ import CommunityResource from '../../models/CommunityResource.js';
 import IndexedReceipt from '../../models/IndexedReceipt.js';
 import IndexedRegistrationEvent from '../../models/IndexedRegistrationEvent.js';
 import IndexedEscrowEvent from '../../models/IndexedEscrowEvent.js';
-import IndexedActivationSummary from '../../models/IndexedActivationSummary.js';
 import IndexedFinancialEvent from '../../models/IndexedFinancialEvent.js';
 import FreedomPlusEvent from '../../models/FreedomPlusEvent.js';
 import FreedomPlusLedgerEntry from '../../models/FreedomPlusLedgerEntry.js';
 import FreedomPlusPayment from '../../models/FreedomPlusPayment.js';
 import freedomPlusAddresses, { freedomPlusSystemVaults } from '../../blockchain/freedomPlusAddresses.js';
 import { fetchCanonicalParticipantCounts } from './canonicalParticipantService.js';
+import { fetchProtocolFinancialMetrics } from './protocolFinancialQueryService.js';
 
 const CACHE_TTL_MS = 15000;
 const cache = new Map();
@@ -49,7 +50,8 @@ async function fetchTreasuryBreakdown(contracts) {
   const usdt = contracts?.usdt;
   const levelManager = contracts?.levelManager;
   if (!usdt || !levelManager) {
-    return { nftPool: '0.00', operations: '0.00', nftPoolRaw: '0', operationsRaw: '0' };
+    return { nftPool: null, operations: null, nftPoolRaw: null, operationsRaw: null,
+      nftPoolBalanceVerified: false, operationsBalanceVerified: false };
   }
 
   try {
@@ -298,68 +300,10 @@ async function fetchGlobalEscrowMetrics(contracts) {
 }
 
 async function fetchGlobalActivationSummaryMetrics() {
-  try {
-    const [summaries, detailedSystemCharges] = await Promise.all([
-      IndexedActivationSummary.find({})
-      .select(
-        'systemCharge nftPoolAmount operationsAmount totalEscrowLocked totalRecycleAllocated activationAmount isFounderRepFreeActivation'
-      )
-        .lean(),
-      IndexedFinancialEvent.find({ eventName: 'SystemChargeDistributedDetailed' })
-        .select('systemChargeTotal nftPoolAmount operationsAmount')
-        .lean(),
-    ]);
-
-    const hasDetailedSystemCharges = detailedSystemCharges.length > 0;
-    const nftPoolReceivedRaw = hasDetailedSystemCharges
-      ? addRawStrings(detailedSystemCharges, 'nftPoolAmount')
-      : addRawStrings(summaries, 'nftPoolAmount');
-    const operationsReceivedRaw = hasDetailedSystemCharges
-      ? addRawStrings(detailedSystemCharges, 'operationsAmount')
-      : addRawStrings(summaries, 'operationsAmount');
-    const systemChargeRaw = hasDetailedSystemCharges
-      ? addRawStrings(detailedSystemCharges, 'systemChargeTotal')
-      : addRawStrings(summaries, 'systemCharge');
-    const activationVolumeRaw = addRawStrings(summaries, 'activationAmount');
-    const activationEscrowRaw = addRawStrings(summaries, 'totalEscrowLocked');
-    const recycleAllocatedRaw = addRawStrings(summaries, 'totalRecycleAllocated');
-
-    const paidActivationCount = summaries.filter(
-      (item) => !item.isFounderRepFreeActivation
-    ).length;
-
-    const founderRepFreeActivationCount = summaries.filter(
-      (item) => item.isFounderRepFreeActivation
-    ).length;
-
-    return {
-      nftPoolReceivedRaw,
-      operationsReceivedRaw,
-      systemChargeRaw,
-      activationVolumeRaw,
-      activationEscrowRaw,
-      recycleAllocatedRaw,
-      paidActivationCount,
-      founderRepFreeActivationCount,
-      activationSummaryCount: summaries.length,
-      systemChargeTruthSource: hasDetailedSystemCharges
-        ? 'indexed_system_charge_distributed_detailed'
-        : 'indexed_activation_summaries',
-    };
-  } catch {
-    return {
-      nftPoolReceivedRaw: 0n,
-      operationsReceivedRaw: 0n,
-      systemChargeRaw: 0n,
-      activationVolumeRaw: 0n,
-      activationEscrowRaw: 0n,
-      recycleAllocatedRaw: 0n,
-      paidActivationCount: 0,
-      founderRepFreeActivationCount: 0,
-      activationSummaryCount: 0,
-      systemChargeTruthSource: 'unavailable',
-    };
-  }
+  const metrics = await fetchProtocolFinancialMetrics();
+  return { ...metrics.fFreedom, latestIncludedBlock: metrics.latestIncludedBlock,
+    accountingStatus: metrics.accountingStatus, accountingUpdatedAt: metrics.accountingUpdatedAt,
+    systemChargeTruthSource: 'indexed_system_charge_distributed_detailed' };
 }
 
 async function fetchVisibleCoreBalance(contracts, financialMetrics = null) {
@@ -400,59 +344,20 @@ async function fetchVisibleCoreBalance(contracts, financialMetrics = null) {
 }
 
 async function fetchFreedomPlusFinancialMetrics() {
-  try {
-    const [charges, payments, activations, nftClaims, operationsWithdrawals] = await Promise.all([
-      FreedomPlusLedgerEntry.find({ category: 'system_charge' })
-        .select('amount details')
-        .lean(),
-      FreedomPlusPayment.find({})
+    const [protocol, payments] = await Promise.all([
+      fetchProtocolFinancialMetrics(),
+      FreedomPlusPayment.find({ chainId: env.CHAIN_ID })
         .select('amount')
-        .lean(),
-      FreedomPlusEvent.find({ eventName: 'PaidActivationSettled' })
-        .select('args')
-        .lean(),
-      FreedomPlusLedgerEntry.find({ category: 'nft_claim' })
-        .select('amount')
-        .lean(),
-      FreedomPlusEvent.find({ contractKey: 'operationsVault', eventName: 'Withdrawal' })
-        .select('args')
         .lean(),
     ]);
 
     return {
-      totalGeneratedRaw: activations.reduce(
-        (total, event) => total + toBigIntSafe(event?.args?.price),
-        0n
-      ),
+      ...protocol.freedomPlus,
+      totalGeneratedRaw: protocol.freedomPlus.chargeableSettlementVolumeRaw,
       totalWalletCreditedRaw: addRawStrings(payments, 'amount'),
-      systemChargeRaw: addRawStrings(charges, 'amount'),
-      nftPoolReceivedRaw: charges.reduce(
-        (total, entry) => total + toBigIntSafe(entry?.details?.nftPoolAmount),
-        0n
-      ),
-      operationsReceivedRaw: charges.reduce(
-        (total, entry) => total + toBigIntSafe(entry?.details?.operationsAmount),
-        0n
-      ),
-      nftDistributedRaw: addRawStrings(nftClaims, 'amount'),
-      operationsUtilizedRaw: operationsWithdrawals.reduce(
-        (total, event) => total + toBigIntSafe(event?.args?.amount),
-        0n
-      ),
-      paidActivationCount: activations.length,
+      nftDistributedRaw: protocol.combined.nftDistributedRaw,
+      operationsUtilizedRaw: protocol.combined.operationsDisbursedRaw,
     };
-  } catch {
-    return {
-      totalGeneratedRaw: 0n,
-      totalWalletCreditedRaw: 0n,
-      systemChargeRaw: 0n,
-      nftPoolReceivedRaw: 0n,
-      operationsReceivedRaw: 0n,
-      nftDistributedRaw: 0n,
-      operationsUtilizedRaw: 0n,
-      paidActivationCount: 0,
-    };
-  }
 }
 
 async function fetchCommunityFinancialMetrics(contracts) {
@@ -470,7 +375,7 @@ async function fetchCommunityFinancialMetrics(contracts) {
       : receiptMetrics.receiptEscrowLockedRaw;
 
   const totalGeneratedRaw =
-    activationMetrics.activationVolumeRaw + freedomPlusMetrics.totalGeneratedRaw;
+    activationMetrics.chargeableSettlementVolumeRaw + freedomPlusMetrics.totalGeneratedRaw;
   const nftPoolReceivedRaw =
     activationMetrics.nftPoolReceivedRaw + freedomPlusMetrics.nftPoolReceivedRaw;
   const operationsReceivedRaw =
@@ -493,6 +398,9 @@ async function fetchCommunityFinancialMetrics(contracts) {
     ...escrowMetrics,
     ...activationMetrics,
     totalGeneratedRaw,
+    activationVolumeRaw: activationMetrics.activationVolumeRaw + freedomPlusMetrics.activationVolumeRaw,
+    chargedRecycleVolumeRaw: activationMetrics.chargedRecycleVolumeRaw + freedomPlusMetrics.chargedRecycleVolumeRaw,
+    recycleSettlementVolumeRaw: activationMetrics.recycleSettlementVolumeRaw + freedomPlusMetrics.recycleSettlementVolumeRaw,
     systemChargeRaw,
     paidActivationCount:
       activationMetrics.paidActivationCount + freedomPlusMetrics.paidActivationCount,
@@ -613,23 +521,8 @@ export async function fetchCommunitySummary() {
     const visibleCoreBalanceRaw = await fetchVisibleCoreBalance(contracts, financialMetrics);
     const nftBalanceVerified = treasury?.nftPoolBalanceVerified === true;
     const operationsBalanceVerified = treasury?.operationsBalanceVerified === true;
-    const nftPoolLiveBalanceRaw = toBigIntSafe(treasury?.nftPoolRaw);
-    const reconciledNftOutflowRaw = nftBalanceVerified
-      && financialMetrics.nftPoolReceivedRaw > nftPoolLiveBalanceRaw
-      ? financialMetrics.nftPoolReceivedRaw - nftPoolLiveBalanceRaw
-      : 0n;
-    const nftPoolDistributedRaw = financialMetrics.nftDistributedRaw > reconciledNftOutflowRaw
-      ? financialMetrics.nftDistributedRaw
-      : reconciledNftOutflowRaw;
-    const operationsLiveBalanceRaw = toBigIntSafe(treasury?.operationsRaw);
-    const reconciledOperationsOutflowRaw =
-      operationsBalanceVerified && financialMetrics.operationsReceivedRaw > operationsLiveBalanceRaw
-        ? financialMetrics.operationsReceivedRaw - operationsLiveBalanceRaw
-        : 0n;
-    const operationsUtilizedRaw =
-      financialMetrics.operationsUtilizedRaw > reconciledOperationsOutflowRaw
-        ? financialMetrics.operationsUtilizedRaw
-        : reconciledOperationsOutflowRaw;
+    const nftPoolDistributedRaw = financialMetrics.nftDistributedRaw;
+    const operationsUtilizedRaw = financialMetrics.operationsUtilizedRaw;
 
     return {
       public: {
@@ -644,6 +537,14 @@ export async function fetchCommunitySummary() {
 
         // New indexed/global financial truth.
         totalGeneratedVolume: formatUsdt(financialMetrics.totalGeneratedRaw),
+        chargeableSettlementVolume: formatUsdt(financialMetrics.totalGeneratedRaw),
+        activationVolume: formatUsdt(financialMetrics.activationVolumeRaw),
+        chargedRecycleVolume: formatUsdt(financialMetrics.chargedRecycleVolumeRaw),
+        recycleSettlementVolume: formatUsdt(financialMetrics.recycleSettlementVolumeRaw),
+        generatedVolumeBasis: 'chargeable_settlement_gross_including_reinvested_funds',
+        latestIncludedFinancialEventBlock: financialMetrics.latestIncludedBlock,
+        accountingStatus: financialMetrics.accountingStatus,
+        accountingUpdatedAt: financialMetrics.accountingUpdatedAt,
         totalWalletCreditedPayouts: formatUsdt(financialMetrics.totalWalletCreditedRaw),
         totalEscrowLockedLifetime: formatUsdt(financialMetrics.escrowLockedLifetimeRaw),
         totalAutoUpgradeUsed: formatUsdt(financialMetrics.usedForUpgradeRaw),
@@ -688,7 +589,8 @@ export async function fetchCommunitySummary() {
         recyclePaidLiquid: formatUsdt(financialMetrics.recyclePaidLiquidRaw),
         recycleEscrowLocked: formatUsdt(financialMetrics.recycleEscrowLockedRaw),
         financialTruthSource: {
-          generatedGross: 'indexed_activation_summaries_plus_freedom_plus_events',
+          generatedGross: 'indexed_gross_settlements_matched_to_system_charges',
+          activationVolume: 'indexed_activation_summaries_plus_freedom_plus_paid_activations',
           receiptLiquidPaid: 'indexed_receipts',
           walletCreditedLiquid: 'indexed_receipts_plus_escrow_releases',
           receiptEscrowLocked: 'indexed_receipts',
@@ -701,12 +603,8 @@ export async function fetchCommunitySummary() {
           systemChargeTotal: financialMetrics.systemChargeTruthSource,
           nftPoolAllocated: financialMetrics.systemChargeTruthSource,
           operationsAllocated: financialMetrics.systemChargeTruthSource,
-          nftPoolDistributed: nftBalanceVerified
-            ? 'indexed_claims_or_accumulated_minus_verified_live_balance'
-            : 'indexed_claim_events_only_live_balance_unavailable',
-          operationsUtilized: operationsBalanceVerified
-            ? 'indexed_withdrawals_or_accumulated_minus_verified_live_balance'
-            : 'indexed_withdrawals_only_live_balance_unavailable',
+          nftPoolDistributed: 'indexed_reward_claim_events',
+          operationsUtilized: 'indexed_operations_disbursements_excluding_internal_migrations',
           nftPoolLiveBalance: 'live_wallet_balance',
           operationsLiveBalance: 'live_wallet_balance',
           recycleAllocated: 'indexed_activation_summaries',

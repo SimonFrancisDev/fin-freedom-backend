@@ -20,6 +20,7 @@ import nftMembershipAbi from './abis/freedom-plus/FreedomNFTMembership.abi.json'
 import nftRewardDistributorAbi from './abis/freedom-plus/FreedomNFTRewardDistributor.abi.json' with { type: 'json' };
 import nftPoolVaultAbi from './abis/freedom-plus/FreedomNFTPoolVault.abi.json' with { type: 'json' };
 import operationsVaultAbi from './abis/freedom-plus/FreedomPlusOperationsVault.abi.json' with { type: 'json' };
+import { operationsDisbursementAbi } from '../operationsAccounting.js';
 
 const specifications = {
   registration: registrationAbi,
@@ -37,7 +38,7 @@ const specifications = {
   nftMembership: nftMembershipAbi,
   nftRewardDistributor: nftRewardDistributorAbi,
   nftPoolVault: nftPoolVaultAbi,
-  operationsVault: operationsVaultAbi,
+  operationsVault: [...operationsVaultAbi, ...operationsDisbursementAbi],
 };
 
 let instance;

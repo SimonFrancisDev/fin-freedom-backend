@@ -9,6 +9,7 @@ import FreedomPlusParticipant from '../../models/FreedomPlusParticipant.js';
 import ReferralCode from '../../models/ReferralCode.js';
 import { fetchCanonicalParticipantCounts } from './canonicalParticipantService.js';
 import { fetchAllEcosystemEarnings } from '../../ecosystemEarningsQueryService.js';
+import { fetchProtocolFinancialMetrics } from './protocolFinancialQueryService.js';
 
 const CACHE_TTL_MS = 15000;
 const cache = new Map();
@@ -260,7 +261,7 @@ export async function fetchCommunityGrowth(days = 14) {
 
 export async function fetchCommunityGlobalStats() {
   return cached('community-analytics:global-stats', async () => {
-    const [participantCounts, freedomPlusUsers, nftMembers, receiptRows, freedomPlusPayments, founderIncome] = await Promise.all([
+    const [participantCounts, freedomPlusUsers, nftMembers, receiptRows, freedomPlusPayments, founderIncome, protocol] = await Promise.all([
       fetchCanonicalParticipantCounts(),
       FreedomPlusParticipant.countDocuments({ chainId: env.CHAIN_ID, registered: true }),
       FreedomPlusLedgerEntry.distinct('wallet', {
@@ -273,6 +274,7 @@ export async function fetchCommunityGlobalStats() {
         .lean(),
       FreedomPlusPayment.find({ chainId: env.CHAIN_ID, distributedToFounders: { $ne: true } }).select('amount').lean(),
       FreedomPlusLedgerEntry.find({ chainId: env.CHAIN_ID, category: 'founder_income' }).select('amount').lean(),
+      fetchProtocolFinancialMetrics(),
     ]);
 
     const freedomPlusLiquidRaw = sumRawField(freedomPlusPayments, 'amount') + sumRawField(founderIncome, 'amount');
@@ -295,10 +297,17 @@ export async function fetchCommunityGlobalStats() {
       totalLiquid: formatRawUsdt(totalLiquidRaw),
       totalGross: formatRawUsdt(totalGrossRaw),
       totalEscrow: formatRawUsdt(totalEscrowRaw),
-      generatedGross: formatRawUsdt(totalGrossRaw),
+      generatedGross: formatRawUsdt(protocol.combined.chargeableSettlementVolumeRaw),
+      totalGeneratedVolume: formatRawUsdt(protocol.combined.chargeableSettlementVolumeRaw),
+      chargeableSettlementVolume: formatRawUsdt(protocol.combined.chargeableSettlementVolumeRaw),
+      activationVolume: formatRawUsdt(protocol.combined.activationVolumeRaw),
+      chargedRecycleVolume: formatRawUsdt(protocol.combined.chargedRecycleVolumeRaw),
+      systemChargeTotal: formatRawUsdt(protocol.combined.systemChargeRaw),
+      generatedVolumeBasis: 'chargeable_settlement_gross_including_reinvested_funds',
+      latestIncludedFinancialEventBlock: protocol.latestIncludedBlock,
       walletCreditedLiquid: formatRawUsdt(totalLiquidRaw),
       receiptEscrowLocked: formatRawUsdt(totalEscrowRaw),
-      financialTruthSource: 'indexed_f_freedom_receipts_plus_freedom_plus_payments',
+      financialTruthSource: 'indexed_gross_settlements_and_separate_recipient_earnings',
     };
   });
 }

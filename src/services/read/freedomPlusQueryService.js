@@ -10,6 +10,7 @@ import FreedomPlusSyncState from '../../models/FreedomPlusSyncState.js';
 import FreedomPlusLedgerEntry from '../../models/FreedomPlusLedgerEntry.js';
 import IndexedRegistrationEvent from '../../models/IndexedRegistrationEvent.js';
 import ReferralCode from '../../models/ReferralCode.js';
+import { fetchProtocolFinancialMetrics } from './protocolFinancialQueryService.js';
 import { getProvider, safeRpcCall } from '../../blockchain/provider.js';
 import { getContracts } from '../../blockchain/contracts.js';
 import {
@@ -353,7 +354,7 @@ export async function freedomPlusDashboard(address) {
   since.setUTCDate(since.getUTCDate() - 6);
   since.setUTCHours(0, 0, 0, 0);
 
-  const [profile, participants, payments, systemLedger, registrations, recentEvents, sync] = await Promise.all([
+  const [profile, participants, payments, systemLedger, registrations, recentEvents, sync, protocol] = await Promise.all([
     freedomPlusParticipant(normalized),
     FreedomPlusParticipant.countDocuments({ chainId: env.CHAIN_ID, registered: true }),
     FreedomPlusPayment.find({ chainId: env.CHAIN_ID }).select('amount').lean(),
@@ -372,6 +373,7 @@ export async function freedomPlusDashboard(address) {
       .select('eventName txHash blockNumber timestamp contractKey args')
       .lean(),
     FreedomPlusSyncState.find({ chainId: env.CHAIN_ID }).sort({ contractKey: 1 }).lean(),
+    fetchProtocolFinancialMetrics(),
   ]);
 
   const sumRaw = (items) => items.reduce((sum, item) => sum + BigInt(item.amount || 0), 0n).toString();
@@ -404,6 +406,10 @@ export async function freedomPlusDashboard(address) {
       participants,
       paymentComponents: payments.length,
       walletCreditedRaw: paymentTotal,
+      generatedGrossRaw: protocol.freedomPlus.chargeableSettlementVolumeRaw.toString(),
+      activationVolumeRaw: protocol.freedomPlus.activationVolumeRaw.toString(),
+      chargedRecycleVolumeRaw: protocol.freedomPlus.chargedRecycleVolumeRaw.toString(),
+      generatedVolumeBasis: 'chargeable_settlement_gross_including_reinvested_funds',
       systemChargesRaw: sumRaw(systemCharges),
       nftInflowRaw,
       operationsInflowRaw,
