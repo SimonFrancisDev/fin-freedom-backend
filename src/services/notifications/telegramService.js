@@ -564,6 +564,8 @@ export async function sendTelegramAttempt(attempt) {
 }
 
 export async function processTelegramDeliveryQueue({ limit = 25 } = {}) {
+  // Transition build only: let old Render senders drain before enabling the new sender.
+  if (env.TELEGRAM_ENABLED) return { ok: true, paused: true, processed: 0, sent: 0, skipped: 0, failed: 0, uncertain: 0 };
   if (!env.TELEGRAM_ENABLED) return { ok: true, skipped: true, processed: 0 };
 
   const attempts = await NotificationDeliveryAttempt.find({
