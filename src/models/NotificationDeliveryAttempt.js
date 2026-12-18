@@ -7,7 +7,7 @@ const notificationDeliveryAttemptSchema = new mongoose.Schema(
     channel: { type: String, enum: ['telegram'], required: true, index: true },
     status: {
       type: String,
-      enum: ['queued', 'sent', 'failed', 'skipped'],
+      enum: ['queued', 'sending', 'sent', 'uncertain', 'failed', 'skipped'],
       default: 'queued',
       index: true,
     },
@@ -15,6 +15,8 @@ const notificationDeliveryAttemptSchema = new mongoose.Schema(
     message: { type: String, default: '' },
     lastError: { type: String, default: '' },
     nextRetryAt: { type: Date, default: null, index: true },
+    dispatchStartedAt: { type: Date, default: null },
+    telegramMessageId: { type: Number, default: null },
     sentAt: { type: Date, default: null },
   },
   { timestamps: true, versionKey: false }

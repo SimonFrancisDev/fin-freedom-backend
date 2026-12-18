@@ -260,11 +260,6 @@ function buildBotDeepLink(code) {
   return username ? `https://t.me/${username}?start=${encodeURIComponent(code)}` : '';
 }
 
-function parseTelegramRetryAfter(errorText) {
-  const match = String(errorText || '').match(/"retry_after"\s*:\s*(\d+)/i);
-  return match ? Math.max(1, Number(match[1])) : 0;
-}
-
 function extractTelegramCode(update = {}) {
   const text = String(update?.message?.text || '').trim();
   if (!text) return '';
@@ -316,23 +311,20 @@ export async function handleTelegramWebhook(update = {}) {
     return { ok: true, ignored: true };
   }
 
-  const subscription = await TelegramSubscription.findOne({
+  const subscription = await TelegramSubscription.findOneAndUpdate({
     verificationCodeHash: hashCode(code),
     status: 'pending',
     verificationExpiresAt: { $gt: new Date() },
-  });
+  }, { $set: {
+    chatId: String(chatId),
+    telegramUserId: String(from.id || '').trim(),
+    username: String(from.username || '').trim(),
+    status: 'active', verificationCodeHash: '', verificationExpiresAt: null,
+  } }, { new: true, writeConcern: { w: 'majority' } });
 
   if (!subscription) {
     return { ok: true, linked: false, reason: 'code_not_found_or_expired' };
   }
-
-  subscription.chatId = String(chatId);
-  subscription.telegramUserId = String(from.id || '').trim();
-  subscription.username = String(from.username || '').trim();
-  subscription.status = 'active';
-  subscription.verificationCodeHash = '';
-  subscription.verificationExpiresAt = null;
-  await subscription.save();
 
   if (isTelegramReady()) {
     fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
@@ -448,58 +440,50 @@ export async function unsubscribeTelegram(walletAddress, proof = {}) {
 export async function dispatchTelegramNotification(notification) {
   if (!env.TELEGRAM_ENABLED || !env.TELEGRAM_USER_NOTIFICATIONS_ENABLED) return null;
 
+  const key = { notificationId: notification._id, channel: 'telegram' };
+  const existing = await NotificationDeliveryAttempt.findOne(key);
+  if (existing) return existing;
   const subscription = await TelegramSubscription.findOne({
     walletAddress: notification.walletAddress,
     status: 'active',
   }).lean();
 
-  if (!subscription || !isTelegramReady()) {
-    return NotificationDeliveryAttempt.create({
-      notificationId: notification._id,
-      walletAddress: notification.walletAddress,
-      channel: 'telegram',
-      status: 'skipped',
-      attemptCount: 0,
-      lastError: !subscription ? 'No active Telegram subscription' : 'Telegram is not configured',
-    });
-  }
-
   const preferenceKey = preferenceKeyForNotification(notification.notificationType);
-  if (preferenceKey && subscription.preferences?.[preferenceKey] === false) {
-    return NotificationDeliveryAttempt.create({
-      notificationId: notification._id,
-      walletAddress: notification.walletAddress,
-      channel: 'telegram',
-      status: 'skipped',
-      attemptCount: 0,
-      lastError: `Telegram preference disabled: ${preferenceKey}`,
-    });
+  let reason = '';
+  if (!subscription) reason = 'No active Telegram subscription';
+  else if (!isTelegramReady()) reason = 'Telegram is not configured';
+  else if (preferenceKey && subscription.preferences?.[preferenceKey] === false) {
+    reason = `Telegram preference disabled: ${preferenceKey}`;
   }
+  // The existing MongoDB _id index is the uniqueness constraint for new personal deliveries.
+  return NotificationDeliveryAttempt.findOneAndUpdate({ _id: notification._id }, {
+    $setOnInsert: { ...key, walletAddress: notification.walletAddress, status: reason ? 'skipped' : 'queued',
+      attemptCount: 0, nextRetryAt: reason ? null : nextRetryDate(1), lastError: reason },
+  }, { upsert: true, new: true, setDefaultsOnInsert: true });
+}
 
-  return NotificationDeliveryAttempt.create({
-    notificationId: notification._id,
-    walletAddress: notification.walletAddress,
-    channel: 'telegram',
-    status: 'queued',
-    attemptCount: 0,
-    nextRetryAt: nextRetryDate(1),
-  });
+async function legacySuppression(attempt, notification) {
+  if (attempt.sentAt) return { status: 'sent', lastError: '' };
+  if (attempt.attemptCount > 0 && !attempt.dispatchStartedAt) {
+    return { status: 'uncertain', lastError: 'Pre-upgrade retry: previous delivery cannot be ruled out' };
+  }
+  if (!notification?._id || String(notification._id) === String(attempt._id)) return null;
+  const key = { channel: 'telegram', notificationId: notification._id };
+  const previous = await NotificationDeliveryAttempt.exists({ ...key, _id: { $ne: attempt._id },
+    $or: [{ sentAt: { $ne: null } }, { status: { $in: ['sent', 'sending', 'uncertain'] } },
+      { attemptCount: { $gt: 0 }, dispatchStartedAt: null }] });
+  const first = await NotificationDeliveryAttempt.findOne(key).sort({ createdAt: 1, _id: 1 }).select('_id').lean();
+  if (previous || String(first?._id) !== String(attempt._id)) {
+    return { status: 'skipped', lastError: 'Duplicate historical delivery record' };
+  }
+  return null;
 }
 
 export async function sendTelegramAttempt(attempt) {
-  if (!attempt || attempt.status === 'sent' || attempt.status === 'skipped') return attempt;
-
+  if (!attempt || attempt.status !== 'queued') return attempt;
   const notification = attempt.notificationId && typeof attempt.notificationId === 'object'
     ? attempt.notificationId
     : null;
-
-  if (!isTelegramReady()) {
-    attempt.status = 'skipped';
-    attempt.lastError = 'Telegram is not configured';
-    await attempt.save();
-    return attempt;
-  }
-
   const subscription = notification?.walletAddress
     ? await TelegramSubscription.findOne({
         walletAddress: notification.walletAddress,
@@ -509,29 +493,38 @@ export async function sendTelegramAttempt(attempt) {
 
   const isPersonal = Boolean(attempt.notificationId || attempt.walletAddress);
   const preferenceKey = notification && preferenceKeyForNotification(notification.notificationType);
-  if (isPersonal && (!env.TELEGRAM_USER_NOTIFICATIONS_ENABLED || !notification?.walletAddress ||
+  let stop = await legacySuppression(attempt, notification);
+  const chatId = isPersonal ? subscription?.chatId : env.TELEGRAM_ADMIN_CHAT_ID;
+  if (!stop && !isTelegramReady()) stop = { status: 'skipped', lastError: 'Telegram is not configured' };
+  if (!stop && isPersonal && (!env.TELEGRAM_USER_NOTIFICATIONS_ENABLED || !notification?.walletAddress ||
       !subscription?.chatId || (preferenceKey && subscription.preferences?.[preferenceKey] === false))) {
-    attempt.status = 'skipped';
-    attempt.lastError = 'Personal Telegram delivery is no longer authorized';
-    attempt.nextRetryAt = null;
-    await attempt.save();
-    return attempt;
+    stop = { status: 'skipped', lastError: 'Personal Telegram delivery is no longer authorized' };
   }
-  const chatId = isPersonal ? subscription.chatId : env.TELEGRAM_ADMIN_CHAT_ID;
-  if (!chatId) {
-    attempt.status = 'skipped';
-    attempt.lastError = 'No Telegram chat configured';
-    await attempt.save();
-    return attempt;
-  }
+  if (!stop && !chatId) stop = { status: 'skipped', lastError: 'No Telegram chat configured' };
 
-  const text = notification
+  let text = notification
     ? renderTemplate(notification.notificationType, notification.i18nParams || {}, subscription?.language || 'en')
     : (attempt.message || attempt.lastError || 'Admin alert.');
+  if (notification?.txHash && Number.isInteger(notification.logIndex) && notification.chainId) {
+    const tx = text.includes(notification.txHash) ? '' : `${notification.txHash}:`;
+    text += `\n#FFN ${notification.chainId}:${tx}${notification.logIndex}`;
+  }
 
+  const now = new Date();
+  const claimed = await NotificationDeliveryAttempt.findOneAndUpdate({
+    _id: attempt._id, status: 'queued', $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+  }, stop ? { $set: { ...stop, nextRetryAt: null } } : {
+    $set: { status: 'sending', dispatchStartedAt: now, nextRetryAt: null }, $inc: { attemptCount: 1 },
+  }, { new: true, writeConcern: { w: 'majority' } });
+  if (!claimed || stop) return claimed;
+
+  // Ambiguous sends must never return to the automatic queue.
+  let outcome = { status: 'uncertain', lastError: 'Telegram delivery was not confirmed' };
   try {
     const response = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: 'POST',
+      signal: AbortSignal.timeout(15000),
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
@@ -540,41 +533,34 @@ export async function sendTelegramAttempt(attempt) {
       }),
     });
 
-    if (!response.ok) {
-      const body = await response.text().catch(() => '');
-      throw new Error(`Telegram send failed: ${response.status} ${body.slice(0, 160)}`);
+    const body = await response.json();
+    if (response.ok && body?.ok === true && Number.isSafeInteger(body.result?.message_id)) {
+      outcome = { status: 'sent', sentAt: new Date(), telegramMessageId: body.result.message_id, lastError: '' };
+    } else if (body?.ok === false && body.error_code === response.status && response.status >= 400 && response.status < 500) {
+      outcome = { status: 'failed', lastError: `Telegram rejected send (${response.status})` };
+      if (response.status === 429 && claimed.attemptCount < env.NOTIFICATION_DELIVERY_RETRY_LIMIT) {
+        const seconds = Number(body.parameters?.retry_after);
+        outcome.status = 'queued';
+        outcome.nextRetryAt = Number.isSafeInteger(seconds) && seconds > 0
+          ? new Date(Date.now() + (seconds + 2) * 1000) : nextRetryDate(claimed.attemptCount + 1);
+      }
     }
-
-    attempt.status = 'sent';
-    attempt.sentAt = new Date();
-    attempt.lastError = '';
-    await attempt.save();
-
-    if (notification?.walletAddress) {
+  } catch {
+    // A lost HTTP response is not proof that Telegram rejected the message.
+  }
+  Object.assign(claimed, outcome);
+  await claimed.save({ w: 'majority' });
+  if (outcome.status === 'sent' && notification?.walletAddress) {
+    try {
       await TelegramSubscription.updateOne(
         { walletAddress: notification.walletAddress },
-        { $set: { lastDeliveredAt: new Date() } }
+        { $max: { lastDeliveredAt: outcome.sentAt } }
       );
+    } catch {
+      console.warn('[TELEGRAM_LAST_DELIVERED_UPDATE_FAILED]', String(claimed._id));
     }
-
-    return attempt;
-  } catch (error) {
-    const errorText = error?.message || String(error);
-    const retryAfterSeconds = parseTelegramRetryAfter(errorText);
-    attempt.attemptCount += 1;
-    attempt.lastError = errorText;
-    if (attempt.attemptCount >= env.NOTIFICATION_DELIVERY_RETRY_LIMIT) {
-      attempt.status = 'failed';
-      attempt.nextRetryAt = null;
-    } else {
-      attempt.status = 'queued';
-      attempt.nextRetryAt = retryAfterSeconds
-        ? new Date(Date.now() + (retryAfterSeconds + 2) * 1000)
-        : nextRetryDate(attempt.attemptCount + 1);
-    }
-    await attempt.save();
-    return attempt;
   }
+  return claimed;
 }
 
 export async function processTelegramDeliveryQueue({ limit = 25 } = {}) {
@@ -592,15 +578,20 @@ export async function processTelegramDeliveryQueue({ limit = 25 } = {}) {
   let sent = 0;
   let failed = 0;
   let skipped = 0;
+  let uncertain = 0;
+  let processed = 0;
 
   for (const attempt of attempts) {
     const result = await sendTelegramAttempt(attempt);
+    if (!result) continue;
+    processed += 1;
     if (result.status === 'sent') sent += 1;
     if (result.status === 'failed') failed += 1;
     if (result.status === 'skipped') skipped += 1;
+    if (result.status === 'uncertain') uncertain += 1;
   }
 
-  return { ok: true, processed: attempts.length, sent, failed, skipped };
+  return { ok: true, processed, sent, failed, skipped, uncertain };
 }
 
 export async function reportAdminTelegramAlert(type, payload = {}) {

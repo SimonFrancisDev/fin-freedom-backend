@@ -312,10 +312,14 @@ export async function updatePreferences(wallet, body = {}) {
 }
 
 export async function getNotificationHealth() {
-  const [total, unread, deliveryFailures] = await Promise.all([
+  const [total, unread, deliveryFailures, deliveryNeedsReview] = await Promise.all([
     Notification.countDocuments(),
     Notification.countDocuments({ status: 'unread' }),
     NotificationDeliveryAttempt.countDocuments({ status: 'failed' }),
+    NotificationDeliveryAttempt.countDocuments({ $or: [
+      { status: 'uncertain' },
+      { status: 'sending', dispatchStartedAt: { $lt: new Date(Date.now() - 5 * 60 * 1000) } },
+    ] }),
   ]);
 
   return {
@@ -325,6 +329,7 @@ export async function getNotificationHealth() {
     total,
     unread,
     deliveryFailures,
+    deliveryNeedsReview,
   };
 }
 
