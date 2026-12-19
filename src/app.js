@@ -20,6 +20,7 @@ import adminNotificationRoutes from './routes/adminNotificationRoutes.js';
 import telegramRoutes from './routes/telegramRoutes.js';
 import profilePrivacyRoutes from './routes/profilePrivacyRoutes.js';
 import taskRoutes from './routes/taskRoutes.js';
+import { journeyRouter } from './routes/journey2026Routes.js';
 import adminTaskRoutes from './routes/adminTaskRoutes.js';
 import launchRoutes, { requireNewFeatureAccess } from './routes/launchRoutes.js';
 
@@ -114,6 +115,7 @@ app.use('/api/admin/notifications', adminNotificationRoutes);
 app.use('/api/telegram', telegramRoutes);
 app.use('/api/profile-privacy', profilePrivacyRoutes);
 app.use('/api/tasks', requireNewFeatureAccess, taskRoutes);
+app.use('/api/journey/2026', journeyRouter());
 app.use('/api/admin/tasks', adminTaskRoutes);
 
 app.use((req, res) => {

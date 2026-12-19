@@ -5,7 +5,9 @@ import { normalizeWalletAddress, requireWalletProof } from '../utils/walletProof
 import env from '../config/env.js';
 
 export const PROFILE_PRIVACY_UPDATE_ACTION = 'profile_privacy_update';
-export const PROFILE_PRIVACY_SESSION_ACTION = 'profile_privacy_session';
+export const PROFILE_PRIVACY_SESSION_ACTION = process.env.JOURNEY_2026_FOUNDER_REVIEW === 'true'
+  ? 'journey_2026_founder_preview_read_only'
+  : 'profile_privacy_session';
 
 export const LOCKED_PROFILE_MESSAGE = 'This profile is locked. You cannot view this profile.';
 
